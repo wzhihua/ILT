@@ -1,4 +1,3 @@
-APP_VERSION = "v0.1.0"
 import csv
 import glob
 import json
@@ -13,6 +12,7 @@ from urllib.parse import urlparse
 import serial
 
 # ==================== 基础配置 ====================
+APP_VERSION = "v0.1.0"
 HOST = "127.0.0.1"
 PORT_HTTP = 8765
 
@@ -32,7 +32,8 @@ clear_event = threading.Event()
 info_event = threading.Event()
 
 shared_state = {
-    "connected": False,
+   "version": APP_VERSION,
+   "connected": False,
     "port": "",
     "model": "搜索中...",
     "fw": "-",
@@ -459,8 +460,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="container">
   <header>
     <div>
-      <h1>ILT5000 实时光强仪表盘</h1>
-      <div class="meta" id="deviceInfo">型号: 加载中... | 固件: - | 校准通道: - | 端口: -</div>
+<h1>ILT5000 实时光强仪表盘 <span id="appVersion" style="font-size:13px;color:#94a3b8;font-weight:normal;"></span></h1>      <div class="meta" id="deviceInfo">型号: 加载中... | 固件: - | 校准通道: - | 端口: -</div>
     </div>
     <div class="status-pill">
       <span class="lamp" id="statusLamp"></span>
@@ -668,6 +668,10 @@ async function poll() {
   try {
     const res = await fetch('/api/data');
     const d = await res.json();
+    
+    if (d.version) {
+      document.getElementById('appVersion').textContent = d.version;
+      }
 
     document.getElementById('deviceInfo').textContent =
       `型号: ${d.model} | 固件: ${d.fw} | 校准通道: ${d.cal} | 端口: ${d.port || '-'}`;
@@ -796,11 +800,10 @@ def main():
     global server_ref
     t = threading.Thread(target=sensor_worker, daemon=True)
     t.start()
-    print(f"ILT5000 网页仪表盘 {APP_VERSION} 已启动: {url}", flush=True)
-
+    
     server_ref = ThreadingHTTPServer((HOST, PORT_HTTP), DashboardHandler)
     url = f"http://{HOST}:{PORT_HTTP}"
-    print(f"ILT5000 网页仪表盘已启动: {url}", flush=True)
+    print(f"ILT5000 网页仪表盘 {APP_VERSION} 已启动: {url}", flush=True)
     print("提示：点击页面上的「设备详情」可查看全部设备信息，点击「停止运行」退出。", flush=True)
     threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
@@ -817,3 +820,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
