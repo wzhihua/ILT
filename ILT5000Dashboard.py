@@ -1,3 +1,4 @@
+APP_VERSION = "v0.1.0"
 import csv
 import glob
 import json
@@ -795,6 +796,7 @@ def main():
     global server_ref
     t = threading.Thread(target=sensor_worker, daemon=True)
     t.start()
+    print(f"ILT5000 网页仪表盘 {APP_VERSION} 已启动: {url}", flush=True)
 
     server_ref = ThreadingHTTPServer((HOST, PORT_HTTP), DashboardHandler)
     url = f"http://{HOST}:{PORT_HTTP}"
