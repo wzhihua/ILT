@@ -297,7 +297,7 @@ def run_connection_test(check_live_reading: bool = CHECK_LIVE_READING) -> bool:
 
 if __name__ == "__main__":
     args = parse_cli_args()
-    # 命令行优先级高于代码里的默认值：传 --read 为 True，传 --no-read 为 False，否则用 CHECK_LIVE_READING
+    # 命令行T优先级高于代码里的默认值：传 --read 为 True，传 --no-read 为 False，否则用 CHECK_LIVE_READING
     if args.read:
         effective_read = True
     elif args.no_read:
