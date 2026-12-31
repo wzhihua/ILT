@@ -136,4 +136,3 @@ python3 analyze_ilt5000_log.py ilt5000_full_log_20261230_220000.csv
    
    - 确认是否已通过 `data_ILT5000.py` 生成过 `ilt5000_full_log_*.csv`，或在命令行显式传入日志文件名。
 
-
