@@ -3,4 +3,6 @@ __pycache__/
 *.pyc
 ilt5000_log_*.csv
 .DS_Store
+*_stats_summary.csvilt5000_*.csv
+ilt5000_latest.json
 *_stats_summary.csv
