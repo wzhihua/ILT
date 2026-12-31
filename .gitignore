@@ -6,3 +6,6 @@ ilt5000_log_*.csv
 *_stats_summary.csvilt5000_*.csv
 ilt5000_latest.json
 *_stats_summary.csv
+ilt5000_*.csv
+ilt5000_latest.json
+*_summary.txt
