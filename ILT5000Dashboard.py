@@ -1,3 +1,4 @@
+import copy
 import csv
 import glob
 import json
@@ -7,25 +8,108 @@ import time
 import webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 from urllib.parse import urlparse
 
 import serial
 
-# ==================== 基础配置 ====================
-APP_VERSION = "v0.1.0"
-HOST = "127.0.0.1"
-PORT_HTTP = 8765
+# ==================== 1. 默认配置与配置文件加载 ====================
+# 零基础提示：
+# 1) DEFAULT_CONFIG 是“保底默认值”。即使没放 ilt5000_config.json，或里面某项写错，
+#    仪表盘也会先用这里的默认值启动，保证不闪退。
+# 2) 建议把波特率、采样间隔、曲线点数、校准倍率、阈值等写进同级目录的 ilt5000_config.json，
+#    方便你和同事统一调整，不用翻 Python 源码。
 
-BAUDRATE = 115200
-SCALE = 1.0           # 额外校准倍率（默认 1.0）
-LM_FT2_TO_LUX = 10.764  # 1 lm/ft^2 = 1 fc ≈ 10.764 lux
-PA_TO_MA = 1e-9       # 1 mA = 1e9 pA
-POLL_INTERVAL = 0.5   # 采样间隔（秒）
-MAX_POINTS = 120      # 曲线保留最近 120 个点
+APP_VERSION = "v0.1.0"      # 软件版本号：显示在终端启动日志与网页标题旁
+HOST = "127.0.0.1"          # 仅在本机访问（127.0.0.1），无需联网
+PORT_HTTP = 8765            # 本地网页端口，浏览器打开 http://127.0.0.1:8765
 
-DEFAULT_LOW = 1.0     # 阈值基准单位：lux
-DEFAULT_HIGH = 3000.0 # 阈值基准单位：lux
-# ==================================================
+CONFIG_FILENAME = "ilt5000_config.json"
+
+DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
+    "serial": {
+        "baudrate": 115200,         # 串口波特率（每秒传输位数）
+        "poll_interval": 0.5,     # 后台采样间隔（秒）
+        "max_points": 120,        # 实时曲线最多保留的采样点数
+    },
+    "calibration": {
+        "scale": 1.0,             # 额外校准倍率（默认 1.0 表示不额外乘除）
+        "lm_ft2_to_lux": 10.764,  # 照度换算系数：1 lm/ft^2 = 1 fc ≈ 10.764 lux
+        "pa_to_ma": 1e-9,         # 电流换算系数：1 mA = 1e9 pA
+    },
+    "thresholds_lux": {
+        "low": 1.0,               # 默认照度报警下限（基准单位：lux）
+        "high": 3000.0,           # 默认照度报警上限（基准单位：lux）
+    },
+}
+
+
+def load_config(filename: str = CONFIG_FILENAME) -> tuple[dict[str, dict[str, Any]], str]:
+    """
+    读取脚本同级目录下的 ilt5000_config.json，并与 DEFAULT_CONFIG 合并。
+    返回：(最终生效的配置字典, 配置文件完整路径)
+    """
+    # deepcopy 会完整复制一份字典，避免合并时修改到 DEFAULT_CONFIG 原型
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    cfg_path = os.path.join(base_dir, filename)
+
+    if not os.path.exists(cfg_path):
+        print(f"[配置] 未找到 {cfg_path}，将使用内置默认配置。", flush=True)
+        return cfg, cfg_path
+
+    try:
+        with open(cfg_path, mode="r", encoding="utf-8") as f:
+            user_cfg = json.load(f)
+
+        if isinstance(user_cfg, dict):
+            for section, section_vals in user_cfg.items():
+                if section in cfg and isinstance(section_vals, dict):
+                    for key, val in section_vals.items():
+                        if key in cfg[section] and val is not None:
+                            default_val = cfg[section][key]
+                            try:
+                                # 注意：Python 中 bool 是 int 的子类，先排除 bool 再转 int
+                                if isinstance(default_val, float):
+                                    cfg[section][key] = float(val)
+                                elif isinstance(default_val, int) and not isinstance(default_val, bool):
+                                    parsed_int = int(val)
+                                    # 曲线点数 max_points 至少要有 1 个点
+                                    if key == "max_points" and parsed_int < 1:
+                                        raise ValueError("max_points 必须大于等于 1")
+                                    cfg[section][key] = parsed_int
+                                else:
+                                    cfg[section][key] = val
+                            except (ValueError, TypeError):
+                                print(
+                                    f"[配置警告] {section}.{key} 的值 ({val!r}) 无效，保留默认值 {default_val!r}。",
+                                    flush=True,
+                                )
+        print(f"[配置] 已加载配置文件: {cfg_path}", flush=True)
+    except Exception as e:
+        print(f"[配置警告] 读取 {cfg_path} 失败（{e}），将使用内置默认配置。", flush=True)
+
+    return cfg, cfg_path
+
+
+# 启动时读取配置，提取各模块需要的参数
+APP_CONFIG, CONFIG_FILE_PATH = load_config()
+
+BAUDRATE: int = APP_CONFIG["serial"]["baudrate"]
+POLL_INTERVAL: float = APP_CONFIG["serial"]["poll_interval"]
+MAX_POINTS: int = APP_CONFIG["serial"]["max_points"]
+SCALE: float = APP_CONFIG["calibration"]["scale"]
+LM_FT2_TO_LUX: float = APP_CONFIG["calibration"]["lm_ft2_to_lux"]
+PA_TO_MA: float = APP_CONFIG["calibration"]["pa_to_ma"]
+DEFAULT_LOW: float = APP_CONFIG["thresholds_lux"]["low"]
+DEFAULT_HIGH: float = APP_CONFIG["thresholds_lux"]["high"]
+# ========================================================
+
+
+# ==================== 2. 线程通信与共享状态 ====================
+# 零基础提示：
+# 后台采数线程（sensor_worker）和网页服务线程（ThreadingHTTPServer）同时运行。
+# 用 Lock 保护共享字典 shared_state，用 Event 传递按钮点击信号（重连、清曲线、查详情、停止）。
 
 state_lock = threading.Lock()
 stop_event = threading.Event()
@@ -35,6 +119,9 @@ info_event = threading.Event()
 
 shared_state = {
     "version": APP_VERSION,
+    "config_file": CONFIG_FILE_PATH,
+    "lm_ft2_to_lux": LM_FT2_TO_LUX,  # 把换算系数也传给前端，保证前后端换算一致
+    "pa_to_ma": PA_TO_MA,
     "connected": False,
     "port": "",
     "model": "搜索中...",
@@ -42,10 +129,10 @@ shared_state = {
     "cal": "-",
     "current_pA": None,
     "current_mA": None,
-    "irradiance": None,     # 统一存储换算后的 lux 值
-    "irradiance_fc": None,  # 对应的 fc (lm/ft^2) 值
+    "irradiance": None,        # 统一按 lux 存储，方便前端实时在 lux 与 fc 之间切换
+    "irradiance_fc": None,     # 对应的 fc (lm/ft^2) 数值
     "irr_raw": "",
-    "status": "init",       # init | ok | low | high | error | stopped
+    "status": "init",          # init | ok | low | high | error | stopped
     "status_text": "正在连接设备...",
     "low_threshold": DEFAULT_LOW,
     "high_threshold": DEFAULT_HIGH,
@@ -85,8 +172,12 @@ DETAIL_COMMANDS = [
 ]
 
 
+# ==================== 3. 串口通信与数据解析 ====================
+
 def send_ilt_cmd(ser: serial.Serial, cmd: str) -> str:
-    """按 ILT 手册时序：先发首字符 -> 停顿 50ms -> 发剩余字符与 \\r"""
+    """
+    按 ILT 手册时序发送命令：先发首字符 -> 停顿 50ms -> 发剩余字符与回车符 \\r。
+    """
     raw = (cmd.strip() + "\r").encode("ascii")
     ser.reset_input_buffer()
 
@@ -102,7 +193,9 @@ def send_ilt_cmd(ser: serial.Serial, cmd: str) -> str:
 
 
 def open_ilt_serial(baudrate: int = BAUDRATE):
-    """自动扫描 /dev/cu.usb* 并找到能正确响应 getmodelname 的 ILT5000 端口"""
+    """
+    自动扫描 /dev/cu.usb* 并找到能正确响应 getmodelname 的 ILT5000 端口。
+    """
     candidates = sorted(glob.glob("/dev/cu.usb*"))
     if not candidates:
         raise RuntimeError("未发现任何 /dev/cu.usb* 串口设备，请检查 USB 连接。")
@@ -128,10 +221,15 @@ def open_ilt_serial(baudrate: int = BAUDRATE):
         except Exception:
             continue
 
-    raise RuntimeError(f"已扫描端口 {candidates}，但均未收到 ILT 响应。请确认已退出 DataLight III。")
+    raise RuntimeError(
+        f"已扫描端口 {candidates}，但均未收到 ILT5000 响应。请确认已退出 DataLight III。"
+    )
 
 
 def parse_number(resp: str, err_map: dict[float, str]):
+    """
+    将串口字符串解析为浮点数；若超时、非数值或命中仪器错误码，返回 (None, 错误说明)。
+    """
     if not resp:
         return None, "超时无返回"
     try:
@@ -144,6 +242,7 @@ def parse_number(resp: str, err_map: dict[float, str]):
 
 
 def query_all_device_details(ser: serial.Serial) -> dict:
+    """逐条查询 DETAIL_COMMANDS 中的只读参数，组装成字典供弹窗展示。"""
     details = {}
     for label, cmd in DETAIL_COMMANDS:
         try:
@@ -154,7 +253,13 @@ def query_all_device_details(ser: serial.Serial) -> dict:
     return details
 
 
+# ==================== 4. 后台采数线程 ====================
+
 def sensor_worker():
+    """
+    后台采数线程：负责连接串口、响应控制信号、按 POLL_INTERVAL 周期采样、
+    计算换算值、更新 shared_state，并在开启记录时写入 CSV。
+    """
     base_dir = os.path.dirname(os.path.abspath(__file__))
     ser = None
     csv_file = None
@@ -184,11 +289,13 @@ def sensor_worker():
 
     try:
         while not stop_event.is_set():
+            # 1) 清空曲线历史点
             if clear_event.is_set():
                 clear_event.clear()
                 with state_lock:
                     shared_state["history"].clear()
 
+            # 2) 重新连接串口
             if reconnect_event.is_set():
                 reconnect_event.clear()
                 close_serial()
@@ -200,6 +307,7 @@ def sensor_worker():
                     })
                 print("[控制] 正在重新扫描并连接串口...", flush=True)
 
+            # 3) 处理 CSV 录制开关
             with record_cmd_lock:
                 want_rec = record_desired
 
@@ -230,9 +338,10 @@ def sensor_worker():
                 close_csv()
                 print(f"[记录] 已停止记录，共保存 {cnt} 条 -> {saved_path}", flush=True)
 
+            # 4) 建立串口连接并读取型号、固件、校准通道
             if ser is None:
                 try:
-                    ser, port, model = open_ilt_serial()
+                    ser, port, model = open_ilt_serial(baudrate=BAUDRATE)
                     fw = send_ilt_cmd(ser, "getfwversion")
                     cal = send_ilt_cmd(ser, "getcalfactor")
                     with state_lock:
@@ -256,7 +365,7 @@ def sensor_worker():
                     time.sleep(1.5)
                     continue
 
-            # 处理“设备详情”查询请求（单线程安全访问串口）
+            # 5) 响应“设备详情”弹窗查询请求
             if info_event.is_set():
                 info_event.clear()
                 with state_lock:
@@ -275,6 +384,7 @@ def sensor_worker():
                         shared_state["device_details"] = {"错误": str(e)}
                         shared_state["details_loading"] = False
 
+            # 6) 常规周期采样：读取电流 (pA -> mA) 与光照度 (lm/ft^2 -> lux / fc)
             try:
                 now_full = time.strftime("%Y-%m-%d %H:%M:%S")
                 now_short = time.strftime("%H:%M:%S")
@@ -288,7 +398,7 @@ def sensor_worker():
                     irr_resp,
                     {
                         -500.0: "未设置校准数据(-500)",
-                        -501.0: "电流超范围(-501)",
+                        -501.0: "电流超出范围(-501)",
                         -502.0: "信号饱和(-502)",
                     },
                 )
@@ -364,6 +474,8 @@ def sensor_worker():
             shared_state["status"] = "stopped"
             shared_state["status_text"] = "服务已停止"
 
+
+# ==================== 5. 前端网页模板（HTML + CSS + JS） ====================
 
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -474,7 +586,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
   canvas { width: 100%; height: 280px; display: block; margin-top: 10px; }
   .footer { margin-top: 14px; font-size: 12px; color: var(--muted); word-break: break-all; }
 
-  /* 弹窗样式 */
   .modal-backdrop {
     display: none; position: fixed; inset: 0;
     background: rgba(2, 6, 23, 0.72); z-index: 1000;
@@ -549,7 +660,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 
   <div class="card" style="margin-bottom: 16px;">
-    <div class="label">阈值报警设置（基准单位: lux，1 lm/ft² = 1 fc ≈ 10.764 lux）</div>
+    <div class="label" id="thresholdLabel">阈值报警设置（基准单位: lux，1 lm/ft² = 1 fc ≈ 10.764 lux）</div>
     <div class="controls">
       <label>下限 (lux) <input type="number" step="any" id="lowInput" /></label>
       <label>上限 (lux) <input type="number" step="any" id="highInput" /></label>
@@ -559,11 +670,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 
   <div class="card">
-    <div class="label" id="chartTitle">光照度实时曲线（自适应缩放，最近 120 个采样点，单位: lux）</div>
+    <div class="label" id="chartTitle">光照度实时曲线（自适应缩放，单位: lux）</div>
     <canvas id="chart" width="900" height="280"></canvas>
   </div>
 
   <div class="footer" id="logInfo">CSV 日志路径: 尚未开始记录</div>
+  <div class="footer" id="configInfo" style="margin-top: 4px;">配置文件: 加载中...</div>
 </div>
 
 <!-- 设备全部信息弹窗 -->
@@ -586,8 +698,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </div>
 
 <script>
-const LUX_PER_FC = 10.764;
-let luxUnit = 'lux'; // 'lux' | 'fc'
+let luxPerFc = 10.764;        // 默认值，随后会同步后端配置里的 lm_ft2_to_lux
+let luxUnit = 'lux';          // 'lux' | 'fc'
 let latestData = null;
 let thresholdsInitialized = false;
 let timerId = null;
@@ -597,7 +709,7 @@ function convertLuxFromBase(luxVal) {
     return null;
   }
   const num = Number(luxVal);
-  return luxUnit === 'fc' ? num / LUX_PER_FC : num;
+  return luxUnit === 'fc' ? num / luxPerFc : num;
 }
 
 function formatAxisNumber(v) {
@@ -622,11 +734,18 @@ function formatMetricNumber(v) {
   return num.toPrecision(5);
 }
 
-function toggleLuxUnit() {
-  luxUnit = luxUnit === 'lux' ? 'fc' : 'lux';
+function updateUnitTexts() {
+  const histLen = (latestData && Array.isArray(latestData.history)) ? latestData.history.length : 0;
   document.getElementById('luxUnitBtn').textContent = luxUnit;
   document.getElementById('chartTitle').textContent =
-    `光照度实时曲线（自适应缩放，最近 120 个采样点，单位: ${luxUnit}）`;
+    `光照度实时曲线（自适应缩放，当前 ${histLen} 点，单位: ${luxUnit}）`;
+  document.getElementById('thresholdLabel').textContent =
+    `阈值报警设置（基准单位: lux，1 lm/ft² = 1 fc ≈ ${luxPerFc} lux）`;
+}
+
+function toggleLuxUnit() {
+  luxUnit = luxUnit === 'lux' ? 'fc' : 'lux';
+  updateUnitTexts();
   if (latestData) {
     renderMetricsAndChart(latestData);
   }
@@ -709,7 +828,7 @@ function drawChart(history, lowThLux, highThLux) {
     return;
   }
 
-  // 纯按当前历史曲线数据做自适应缩放，避免被阈值线压平
+  // 自适应缩放：按当前有效采样点上下限计算并留 8% 边距
   const vals = series.map(p => p.val);
   let minV = Math.min(...vals);
   let maxV = Math.max(...vals);
@@ -736,7 +855,6 @@ function drawChart(history, lowThLux, highThLux) {
     ctx.fillText(formatAxisNumber(v), 6, y + 4);
   }
 
-  // 阈值线仅在当前自适应视野内绘制，方便对照
   const lowDisp = convertLuxFromBase(lowThLux);
   const highDisp = convertLuxFromBase(highThLux);
 
@@ -799,9 +917,10 @@ function renderMetricsAndChart(d) {
   document.getElementById('irrRaw').textContent =
     `原始返回 (lm/ft²): ${d.irr_raw || '-'}`;
 
+  const paToMaFactor = (d.pa_to_ma !== undefined && d.pa_to_ma !== null) ? Number(d.pa_to_ma) : 1e-9;
   const currMa = d.current_mA !== null && d.current_mA !== undefined
     ? Number(d.current_mA)
-    : (d.current_pA !== null && d.current_pA !== undefined ? Number(d.current_pA) * 1e-9 : null);
+    : (d.current_pA !== null && d.current_pA !== undefined ? Number(d.current_pA) * paToMaFactor : null);
 
   document.getElementById('currValue').textContent =
     currMa !== null && Number.isFinite(currMa) ? currMa.toExponential(3) : '--';
@@ -814,6 +933,11 @@ async function poll() {
     const res = await fetch('/api/data');
     const d = await res.json();
     latestData = d;
+
+    if (d.lm_ft2_to_lux !== undefined && d.lm_ft2_to_lux !== null && Number(d.lm_ft2_to_lux) > 0) {
+      luxPerFc = Number(d.lm_ft2_to_lux);
+    }
+    updateUnitTexts();
 
     if (d.version) {
       document.getElementById('appVersion').textContent = d.version;
@@ -835,6 +959,8 @@ async function poll() {
     document.getElementById('timestamp').textContent = `更新时间: ${d.timestamp || '-'}`;
     document.getElementById('logInfo').textContent =
       d.log_path ? `CSV 日志路径: ${d.log_path}` : 'CSV 日志路径: 尚未开始记录';
+    document.getElementById('configInfo').textContent =
+      d.config_file ? `配置文件: ${d.config_file}` : '配置文件: 内置默认配置';
 
     if (!thresholdsInitialized) {
       document.getElementById('lowInput').value = d.low_threshold;
@@ -857,6 +983,8 @@ poll();
 </html>
 """
 
+
+# ==================== 6. HTTP 请求处理类（前后端通信桥梁） ====================
 
 class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
@@ -936,6 +1064,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
 
+# ==================== 7. 程序主入口 ====================
+
 def main():
     global server_ref
     t = threading.Thread(target=sensor_worker, daemon=True)
@@ -944,6 +1074,7 @@ def main():
     server_ref = ThreadingHTTPServer((HOST, PORT_HTTP), DashboardHandler)
     url = f"http://{HOST}:{PORT_HTTP}"
     print(f"ILT5000 网页仪表盘 {APP_VERSION} 已启动: {url}", flush=True)
+    print(f"当前配置: 采样间隔={POLL_INTERVAL}s, 曲线点数={MAX_POINTS}, 阈值=[{DEFAULT_LOW}, {DEFAULT_HIGH}] lux", flush=True)
     print("提示：点击页面上的「设备详情」可查看全部设备信息，点击「停止运行」退出。", flush=True)
     threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 

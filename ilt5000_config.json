@@ -1,0 +1,15 @@
+{
+  "serial": {
+    "baudrate": 115200,
+    "poll_interval": 1.0
+  },
+  "calibration": {
+    "scale": 1.0,
+    "lm_ft2_to_lux": 10.764,
+    "pa_to_ma": 1e-9
+  },
+  "thresholds_lux": {
+    "low": 5.0,
+    "high": 3000.0
+  }
+}
