@@ -17,12 +17,14 @@ HOST = "127.0.0.1"
 PORT_HTTP = 8765
 
 BAUDRATE = 115200
-SCALE = 1.0           # 你实测固件返回科学计数法真实值；如需 x0.001 可改回 0.001
+SCALE = 1.0           # 额外校准倍率（默认 1.0）
+LM_FT2_TO_LUX = 10.764  # 1 lm/ft^2 = 1 fc ≈ 10.764 lux
+PA_TO_MA = 1e-9       # 1 mA = 1e9 pA
 POLL_INTERVAL = 0.5   # 采样间隔（秒）
 MAX_POINTS = 120      # 曲线保留最近 120 个点
 
-DEFAULT_LOW = 1.0
-DEFAULT_HIGH = 3000.0
+DEFAULT_LOW = 1.0     # 阈值基准单位：lux
+DEFAULT_HIGH = 3000.0 # 阈值基准单位：lux
 # ==================================================
 
 state_lock = threading.Lock()
@@ -32,14 +34,16 @@ clear_event = threading.Event()
 info_event = threading.Event()
 
 shared_state = {
-   "version": APP_VERSION,
-   "connected": False,
+    "version": APP_VERSION,
+    "connected": False,
     "port": "",
     "model": "搜索中...",
     "fw": "-",
     "cal": "-",
     "current_pA": None,
-    "irradiance": None,
+    "current_mA": None,
+    "irradiance": None,     # 统一存储换算后的 lux 值
+    "irradiance_fc": None,  # 对应的 fc (lm/ft^2) 值
     "irr_raw": "",
     "status": "init",       # init | ok | low | high | error | stopped
     "status_text": "正在连接设备...",
@@ -74,7 +78,7 @@ DETAIL_COMMANDS = [
     ("设备时钟 (getdatetime)", "getdatetime"),
     ("当前电压 uV (getvoltage)", "getvoltage"),
     ("当前电流 pA (getcurrent)", "getcurrent"),
-    ("当前光强 (getirradiance)", "getirradiance"),
+    ("当前光强 lm/ft² (getirradiance)", "getirradiance"),
     ("100% 参考电压 uV (get100perc)", "get100perc"),
     ("透射率 %×10 (gettrans)", "gettrans"),
     ("光密度 ×100 (getod)", "getod"),
@@ -204,7 +208,15 @@ def sensor_worker():
                 log_path = os.path.join(base_dir, log_filename)
                 csv_file = open(log_path, mode="w", newline="", encoding="utf-8")
                 csv_writer = csv.writer(csv_file)
-                csv_writer.writerow(["时间戳", "电流(pA)", "光亮度原始值", "光亮度换算值", "状态"])
+                csv_writer.writerow([
+                    "时间戳",
+                    "电流原始值(pA)",
+                    "电流换算值(mA)",
+                    "光亮度原始值(lm/ft²)",
+                    "光亮度(lux)",
+                    "光亮度(fc)",
+                    "状态",
+                ])
                 csv_file.flush()
                 with state_lock:
                     shared_state["recording"] = True
@@ -269,6 +281,7 @@ def sensor_worker():
 
                 curr_resp = send_ilt_cmd(ser, "getcurrent")
                 curr_val, _ = parse_number(curr_resp, {-500.0: "电压饱和(-500)"})
+                curr_ma = (curr_val * SCALE * PA_TO_MA) if curr_val is not None else None
 
                 irr_resp = send_ilt_cmd(ser, "getirradiance")
                 irr_raw, irr_err = parse_number(
@@ -285,32 +298,48 @@ def sensor_worker():
                     high_th = shared_state["high_threshold"]
                     shared_state["timestamp"] = now_full
                     shared_state["current_pA"] = curr_val
+                    shared_state["current_mA"] = curr_ma
                     shared_state["irr_raw"] = irr_resp
 
                     if irr_raw is not None:
-                        irr_val = irr_raw * SCALE
-                        shared_state["irradiance"] = irr_val
+                        irr_fc = irr_raw * SCALE
+                        irr_lux = irr_fc * LM_FT2_TO_LUX
+                        shared_state["irradiance"] = irr_lux
+                        shared_state["irradiance_fc"] = irr_fc
                         shared_state["history"].append({
                             "t": now_short,
-                            "v": irr_val,
-                            "c": curr_val,
+                            "v": irr_lux,
+                            "fc": irr_fc,
+                            "c_pA": curr_val,
+                            "c_mA": curr_ma,
                         })
-                        if irr_val < low_th:
-                            status, status_text = "low", f"偏低 (< {low_th})"
-                        elif irr_val > high_th:
-                            status, status_text = "high", f"偏高 (> {high_th})"
+                        if irr_lux < low_th:
+                            status, status_text = "low", f"偏低 (< {low_th:.2f} lux)"
+                        elif irr_lux > high_th:
+                            status, status_text = "high", f"偏高 (> {high_th:.2f} lux)"
                         else:
                             status, status_text = "ok", "正常"
                     else:
                         shared_state["irradiance"] = None
+                        shared_state["irradiance_fc"] = None
                         status, status_text = "error", f"异常: {irr_err}"
 
                     shared_state["status"] = status
                     shared_state["status_text"] = status_text
 
                 if csv_writer is not None:
-                    irr_log = f"{irr_raw * SCALE:.6g}" if irr_raw is not None else "N/A"
-                    csv_writer.writerow([now_full, curr_resp, irr_resp, irr_log, status_text])
+                    curr_ma_log = f"{curr_ma:.6e}" if curr_ma is not None else "N/A"
+                    irr_lux_log = f"{irr_raw * SCALE * LM_FT2_TO_LUX:.6g}" if irr_raw is not None else "N/A"
+                    irr_fc_log = f"{irr_raw * SCALE:.6g}" if irr_raw is not None else "N/A"
+                    csv_writer.writerow([
+                        now_full,
+                        curr_resp,
+                        curr_ma_log,
+                        irr_resp,
+                        irr_lux_log,
+                        irr_fc_log,
+                        status_text,
+                    ])
                     csv_file.flush()
                     with state_lock:
                         shared_state["record_count"] += 1
@@ -389,7 +418,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
     border-radius: 12px; padding: 16px 18px;
   }
   .label { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+  .value-row {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  }
   .value { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .unit-toggle {
+    padding: 4px 10px; border-radius: 999px;
+    border: 1px solid var(--accent); background: rgba(56, 189, 248, 0.14);
+    color: var(--accent); font-size: 13px; font-weight: 600;
+    cursor: pointer; transition: background 0.15s, color 0.15s;
+  }
+  .unit-toggle:hover {
+    background: var(--accent); color: #082f49;
+  }
+  .unit-static {
+    font-size: 14px; font-weight: 600; color: var(--muted);
+  }
   .sub { font-size: 12px; color: var(--muted); margin-top: 6px; }
   .toolbar {
     display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
@@ -460,7 +504,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="container">
   <header>
     <div>
-<h1>ILT5000 实时光强仪表盘 <span id="appVersion" style="font-size:13px;color:#94a3b8;font-weight:normal;"></span></h1>      <div class="meta" id="deviceInfo">型号: 加载中... | 固件: - | 校准通道: - | 端口: -</div>
+      <h1>ILT5000 实时光强仪表盘 <span id="appVersion" style="font-size:13px;color:#94a3b8;font-weight:normal;"></span></h1>
+      <div class="meta" id="deviceInfo">型号: 加载中... | 固件: - | 校准通道: - | 端口: -</div>
     </div>
     <div class="status-pill">
       <span class="lamp" id="statusLamp"></span>
@@ -486,29 +531,35 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <div class="grid">
     <div class="card">
-      <div class="label">当前光亮度 (Irradiance)</div>
-      <div class="value" id="irrValue">--</div>
-      <div class="sub" id="irrRaw">原始返回: -</div>
+      <div class="label">当前光照度 (Illuminance)</div>
+      <div class="value-row">
+        <div class="value" id="irrValue">--</div>
+        <button type="button" class="unit-toggle" id="luxUnitBtn" onclick="toggleLuxUnit()" title="点击切换 lux 与 fc (lm/ft²)">lux</button>
+      </div>
+      <div class="sub" id="irrRaw">原始返回 (lm/ft²): -</div>
     </div>
     <div class="card">
       <div class="label">探测器电流 (Current)</div>
-      <div class="value" id="currValue">--</div>
+      <div class="value-row">
+        <div class="value" id="currValue">--</div>
+        <span class="unit-static">mA</span>
+      </div>
       <div class="sub" id="timestamp">更新时间: -</div>
     </div>
   </div>
 
   <div class="card" style="margin-bottom: 16px;">
-    <div class="label">阈值报警设置（实时生效）</div>
+    <div class="label">阈值报警设置（基准单位: lux，1 lm/ft² = 1 fc ≈ 10.764 lux）</div>
     <div class="controls">
-      <label>下限 <input type="number" step="any" id="lowInput" /></label>
-      <label>上限 <input type="number" step="any" id="highInput" /></label>
+      <label>下限 (lux) <input type="number" step="any" id="lowInput" /></label>
+      <label>上限 (lux) <input type="number" step="any" id="highInput" /></label>
       <button class="btn btn-accent" onclick="saveThresholds()">应用阈值</button>
       <span id="saveHint" style="font-size:12px;color:#22c55e;"></span>
     </div>
   </div>
 
   <div class="card">
-    <div class="label">光亮度实时曲线（最近 120 个采样点）</div>
+    <div class="label" id="chartTitle">光照度实时曲线（自适应缩放，最近 120 个采样点，单位: lux）</div>
     <canvas id="chart" width="900" height="280"></canvas>
   </div>
 
@@ -535,8 +586,51 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </div>
 
 <script>
+const LUX_PER_FC = 10.764;
+let luxUnit = 'lux'; // 'lux' | 'fc'
+let latestData = null;
 let thresholdsInitialized = false;
 let timerId = null;
+
+function convertLuxFromBase(luxVal) {
+  if (luxVal === null || luxVal === undefined || Number.isNaN(Number(luxVal))) {
+    return null;
+  }
+  const num = Number(luxVal);
+  return luxUnit === 'fc' ? num / LUX_PER_FC : num;
+}
+
+function formatAxisNumber(v) {
+  if (!Number.isFinite(v)) return '-';
+  if (v === 0) return '0.00';
+  const absV = Math.abs(v);
+  if (absV >= 10000 || absV < 0.01) {
+    return v.toExponential(2);
+  }
+  return v.toFixed(2);
+}
+
+function formatMetricNumber(v) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) {
+    return '--';
+  }
+  const num = Number(v);
+  const absV = Math.abs(num);
+  if (absV > 0 && (absV >= 100000 || absV < 0.001)) {
+    return num.toExponential(3);
+  }
+  return num.toPrecision(5);
+}
+
+function toggleLuxUnit() {
+  luxUnit = luxUnit === 'lux' ? 'fc' : 'lux';
+  document.getElementById('luxUnitBtn').textContent = luxUnit;
+  document.getElementById('chartTitle').textContent =
+    `光照度实时曲线（自适应缩放，最近 120 个采样点，单位: ${luxUnit}）`;
+  if (latestData) {
+    renderMetricsAndChart(latestData);
+  }
+}
 
 async function postAction(url) {
   try {
@@ -584,13 +678,13 @@ async function saveThresholds() {
   }
 }
 
-function drawChart(history, lowTh, highTh) {
+function drawChart(history, lowThLux, highThLux) {
   const canvas = document.getElementById('chart');
   const ctx = canvas.getContext('2d');
   const W = canvas.width, H = canvas.height;
   ctx.clearRect(0, 0, W, H);
 
-  const padL = 68, padR = 20, padT = 18, padB = 28;
+  const padL = 74, padR = 22, padT = 18, padB = 28;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
@@ -601,16 +695,35 @@ function drawChart(history, lowTh, highTh) {
     return;
   }
 
-  const vals = history.map(p => p.v);
-  let minV = Math.min(...vals, lowTh);
-  let maxV = Math.max(...vals, highTh);
-  if (minV === maxV) { minV -= 1; maxV += 1; }
+  const series = history
+    .map(p => ({
+      t: p.t,
+      val: convertLuxFromBase(p.v)
+    }))
+    .filter(p => p.val !== null && Number.isFinite(p.val));
+
+  if (series.length === 0) {
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '14px sans-serif';
+    ctx.fillText('暂无有效光照度数据...', padL + 20, H / 2);
+    return;
+  }
+
+  // 纯按当前历史曲线数据做自适应缩放，避免被阈值线压平
+  const vals = series.map(p => p.val);
+  let minV = Math.min(...vals);
+  let maxV = Math.max(...vals);
+  if (minV === maxV) {
+    const delta = Math.abs(minV) > 0 ? Math.abs(minV) * 0.1 : 1;
+    minV -= delta;
+    maxV += delta;
+  }
   const margin = (maxV - minV) * 0.08;
   minV -= margin;
   maxV += margin;
 
   const yOf = v => padT + plotH - ((v - minV) / (maxV - minV)) * plotH;
-  const xOf = i => padL + (history.length === 1 ? plotW / 2 : (i / (history.length - 1)) * plotW);
+  const xOf = i => padL + (series.length === 1 ? plotW / 2 : (i / (series.length - 1)) * plotW);
 
   ctx.strokeStyle = '#334155';
   ctx.lineWidth = 1;
@@ -620,29 +733,45 @@ function drawChart(history, lowTh, highTh) {
     const v = minV + ((maxV - minV) * k) / 4;
     const y = yOf(v);
     ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
-    ctx.fillText(v >= 1000 || Math.abs(v) < 0.01 ? v.toExponential(2) : v.toFixed(2), 6, y + 4);
+    ctx.fillText(formatAxisNumber(v), 6, y + 4);
   }
+
+  // 阈值线仅在当前自适应视野内绘制，方便对照
+  const lowDisp = convertLuxFromBase(lowThLux);
+  const highDisp = convertLuxFromBase(highThLux);
 
   ctx.save();
   ctx.setLineDash([6, 4]);
-  ctx.strokeStyle = '#f59e0b';
-  ctx.beginPath(); ctx.moveTo(padL, yOf(lowTh)); ctx.lineTo(W - padR, yOf(lowTh)); ctx.stroke();
-  ctx.strokeStyle = '#ef4444';
-  ctx.beginPath(); ctx.moveTo(padL, yOf(highTh)); ctx.lineTo(W - padR, yOf(highTh)); ctx.stroke();
+  ctx.font = '11px sans-serif';
+  if (lowDisp !== null && Number.isFinite(lowDisp) && lowDisp >= minV && lowDisp <= maxV) {
+    const yLow = yOf(lowDisp);
+    ctx.strokeStyle = '#f59e0b';
+    ctx.beginPath(); ctx.moveTo(padL, yLow); ctx.lineTo(W - padR, yLow); ctx.stroke();
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillText(`低限 ${formatAxisNumber(lowDisp)} ${luxUnit}`, padL + 6, yLow - 4);
+  }
+  if (highDisp !== null && Number.isFinite(highDisp) && highDisp >= minV && highDisp <= maxV) {
+    const yHigh = yOf(highDisp);
+    ctx.strokeStyle = '#ef4444';
+    ctx.beginPath(); ctx.moveTo(padL, yHigh); ctx.lineTo(W - padR, yHigh); ctx.stroke();
+    ctx.fillStyle = '#ef4444';
+    ctx.fillText(`高限 ${formatAxisNumber(highDisp)} ${luxUnit}`, padL + 6, yHigh - 4);
+  }
   ctx.restore();
 
   ctx.strokeStyle = '#38bdf8';
   ctx.lineWidth = 2.2;
   ctx.beginPath();
-  history.forEach((p, i) => {
-    const x = xOf(i), y = yOf(p.v);
+  series.forEach((p, i) => {
+    const x = xOf(i), y = yOf(p.val);
     if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   });
   ctx.stroke();
 
   ctx.fillStyle = '#94a3b8';
-  ctx.fillText(history[0].t, padL, H - 8);
-  const lastT = history[history.length - 1].t;
+  ctx.font = '11px sans-serif';
+  ctx.fillText(series[0].t, padL, H - 8);
+  const lastT = series[series.length - 1].t;
   ctx.fillText(lastT, W - padR - 52, H - 8);
 }
 
@@ -664,14 +793,31 @@ function renderDetails(d) {
   ).join('');
 }
 
+function renderMetricsAndChart(d) {
+  const dispIrr = convertLuxFromBase(d.irradiance);
+  document.getElementById('irrValue').textContent = formatMetricNumber(dispIrr);
+  document.getElementById('irrRaw').textContent =
+    `原始返回 (lm/ft²): ${d.irr_raw || '-'}`;
+
+  const currMa = d.current_mA !== null && d.current_mA !== undefined
+    ? Number(d.current_mA)
+    : (d.current_pA !== null && d.current_pA !== undefined ? Number(d.current_pA) * 1e-9 : null);
+
+  document.getElementById('currValue').textContent =
+    currMa !== null && Number.isFinite(currMa) ? currMa.toExponential(3) : '--';
+
+  drawChart(d.history, d.low_threshold, d.high_threshold);
+}
+
 async function poll() {
   try {
     const res = await fetch('/api/data');
     const d = await res.json();
-    
+    latestData = d;
+
     if (d.version) {
       document.getElementById('appVersion').textContent = d.version;
-      }
+    }
 
     document.getElementById('deviceInfo').textContent =
       `型号: ${d.model} | 固件: ${d.fw} | 校准通道: ${d.cal} | 端口: ${d.port || '-'}`;
@@ -686,12 +832,6 @@ async function poll() {
     document.getElementById('recStatusText').textContent =
       d.recording ? `正在记录 (${d.record_count} 条)` : (d.record_count > 0 ? `已停止 (共 ${d.record_count} 条)` : '未记录');
 
-    document.getElementById('irrValue').textContent =
-      d.irradiance !== null ? Number(d.irradiance).toPrecision(5) : '--';
-    document.getElementById('irrRaw').textContent = `原始返回: ${d.irr_raw || '-'}`;
-
-    document.getElementById('currValue').textContent =
-      d.current_pA !== null ? Number(d.current_pA).toExponential(3) + ' pA' : '--';
     document.getElementById('timestamp').textContent = `更新时间: ${d.timestamp || '-'}`;
     document.getElementById('logInfo').textContent =
       d.log_path ? `CSV 日志路径: ${d.log_path}` : 'CSV 日志路径: 尚未开始记录';
@@ -702,7 +842,7 @@ async function poll() {
       thresholdsInitialized = true;
     }
 
-    drawChart(d.history, d.low_threshold, d.high_threshold);
+    renderMetricsAndChart(d);
     renderDetails(d);
   } catch (err) {
     document.getElementById('statusLamp').className = 'lamp error';
@@ -800,7 +940,7 @@ def main():
     global server_ref
     t = threading.Thread(target=sensor_worker, daemon=True)
     t.start()
-    
+
     server_ref = ThreadingHTTPServer((HOST, PORT_HTTP), DashboardHandler)
     url = f"http://{HOST}:{PORT_HTTP}"
     print(f"ILT5000 网页仪表盘 {APP_VERSION} 已启动: {url}", flush=True)
@@ -820,4 +960,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
