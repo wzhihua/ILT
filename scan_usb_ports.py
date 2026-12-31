@@ -1,3 +1,10 @@
+"""
+Copyright (c) 2026 Zhihua Wang. All rights reserved.
+
+项目名称：ILT5000 实时监控与数据分析套件
+说明：本脚本仅供授权内部使用，未经许可请勿用于商业分发或公开转载。
+"""
+
 import time
 import serial
 from serial.tools import list_ports

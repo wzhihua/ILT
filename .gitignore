@@ -9,3 +9,4 @@ ilt5000_latest.json
 ilt5000_*.csv
 ilt5000_latest.json
 *_summary.txt
+add_copyright.py
